@@ -29,6 +29,7 @@ class HoverManager: ObservableObject {
     private var renamingCheckTimer: Timer?
     private var lastMouseLocation: CGPoint = .zero
     private var metadataRequestToken: UInt64 = 0
+    private var metadataExtractionTask: Task<Void, Never>?
     private let settings = AppSettings.shared
     private var isTracking = false
 
@@ -312,11 +313,19 @@ class HoverManager: ObservableObject {
         // No-op if we are already showing metadata for the same file
         guard currentFileInfo?.path != filePath else { return }
 
+        // Do not leave the previous file's metadata visible while the new
+        // asynchronous extraction is pending. The request token below prevents
+        // an older completion from repopulating the window.
+        hideHoverWindow()
+        currentFileInfo = nil
         let requestToken = beginMetadataRequest()
         let extractionPolicy = FileInfo.MetadataExtractionPolicy.from(settings: settings)
 
-        Task { [weak self] in
-            guard let fileInfo = await FileInfo.from(path: filePath, policy: extractionPolicy) else {
+        metadataExtractionTask = Task { [weak self] in
+            let fileInfo = await FileInfo.from(path: filePath, policy: extractionPolicy)
+            guard let self, self.isMetadataRequestCurrent(requestToken) else { return }
+            self.metadataExtractionTask = nil
+            guard let fileInfo else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
                     guard self.isMetadataRequestCurrent(requestToken) else { return }
@@ -426,12 +435,16 @@ class HoverManager: ObservableObject {
 
     /// Creates a new token for metadata extraction and invalidates older pending results.
     private func beginMetadataRequest() -> UInt64 {
+        metadataExtractionTask?.cancel()
+        metadataExtractionTask = nil
         metadataRequestToken &+= 1
         return metadataRequestToken
     }
 
     /// Invalidates all in-flight metadata extraction results.
     private func invalidateMetadataRequests() {
+        metadataExtractionTask?.cancel()
+        metadataExtractionTask = nil
         metadataRequestToken &+= 1
     }
 

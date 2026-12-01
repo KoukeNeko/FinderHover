@@ -241,8 +241,11 @@ class AppSettings: ObservableObject {
     @Published var showVideoBitrate: Bool {
         didSet { UserDefaults.standard.set(showVideoBitrate, forKey: "showVideoBitrate") }
     }
-    @Published var showVideoHDR: Bool {
-        didSet { UserDefaults.standard.set(showVideoHDR, forKey: "showVideoHDR") }
+    @Published var showVideoGamma: Bool {
+        didSet { UserDefaults.standard.set(showVideoGamma, forKey: "showVideoGamma") }
+    }
+    @Published var showVideoGamut: Bool {
+        didSet { UserDefaults.standard.set(showVideoGamut, forKey: "showVideoGamut") }
     }
 
     // Audio information display
@@ -976,7 +979,9 @@ class AppSettings: ObservableObject {
         self.showVideoCodec = UserDefaults.standard.object(forKey: "showVideoCodec") as? Bool ?? Constants.Defaults.showVideoCodec
         self.showVideoFrameRate = UserDefaults.standard.object(forKey: "showVideoFrameRate") as? Bool ?? Constants.Defaults.showVideoFrameRate
         self.showVideoBitrate = UserDefaults.standard.object(forKey: "showVideoBitrate") as? Bool ?? Constants.Defaults.showVideoBitrate
-        self.showVideoHDR = UserDefaults.standard.object(forKey: "showVideoHDR") as? Bool ?? Constants.Defaults.showVideoHDR
+        VideoColorPreferences.migrate(in: .standard)
+        self.showVideoGamma = UserDefaults.standard.object(forKey: "showVideoGamma") as? Bool ?? Constants.Defaults.showVideoGamma
+        self.showVideoGamut = UserDefaults.standard.object(forKey: "showVideoGamut") as? Bool ?? Constants.Defaults.showVideoGamut
         self.showAudio = UserDefaults.standard.object(forKey: "showAudio") as? Bool ?? Constants.Defaults.showAudio
         self.showAudioTitle = UserDefaults.standard.object(forKey: "showAudioTitle") as? Bool ?? Constants.Defaults.showAudioTitle
         self.showAudioArtist = UserDefaults.standard.object(forKey: "showAudioArtist") as? Bool ?? Constants.Defaults.showAudioArtist
@@ -1288,7 +1293,8 @@ class AppSettings: ObservableObject {
         showVideoCodec = Constants.Defaults.showVideoCodec
         showVideoFrameRate = Constants.Defaults.showVideoFrameRate
         showVideoBitrate = Constants.Defaults.showVideoBitrate
-        showVideoHDR = Constants.Defaults.showVideoHDR
+        showVideoGamma = Constants.Defaults.showVideoGamma
+        showVideoGamut = Constants.Defaults.showVideoGamut
         showAudio = Constants.Defaults.showAudio
         showAudioTitle = Constants.Defaults.showAudioTitle
         showAudioArtist = Constants.Defaults.showAudioArtist

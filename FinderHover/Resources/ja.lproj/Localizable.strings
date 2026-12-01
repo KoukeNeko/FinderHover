@@ -814,7 +814,7 @@
 "hover.v2.frontmatter" = "%@ フロントマター";
 "hover.v2.fontSample" = "The quick brown fox jumps over the lazy dog";
 "hover.v2.colorSpace" = "カラースペース";
-"hover.v2.colorPrimaries" = "色域";
+"hover.v2.colorPrimaries" = "色の三原色";
 "hover.v2.transferFunction" = "伝達関数";
 "hover.v2.albumArtist" = "アルバムアーティスト";
 "hover.v2.dataFork" = "データフォーク";
@@ -824,3 +824,23 @@
 "hover.v2.hidden" = "非表示";
 "settings.display.off" = "オフ";
 "settings.behavior.preview.delay" = "%.1f 秒後に表示";
+
+// Video capture color metadata
+"hover.video.Gamma" = "ガンマ / Logプロファイル";
+"hover.video.Gamut" = "色域";
+"hover.video.colorMode" = "カラー モード · GoPro";
+"hover.video.insta360ColorMode" = "カラー モード · Insta360";
+"hover.video.goProGamma" = "ガンマ / Log プロファイル · GoPro 設定";
+"hover.video.gammaLook" = "ガンマ · ルック";
+"hover.video.primariesLook" = "色の三原色 · ルック";
+"hover.video.gammaCaptureLook" = "ガンマ / Logプロファイル · 撮影 / ルック";
+"hover.video.gamutCaptureLook" = "色域 · 撮影 / ルックの色の三原色";
+"settings.video.gamutPrimaries" = "色域 / 色の三原色";
+
+"hover.video.rawViewingGamma" = "ガンマ · RAW 表示（埋め込み）";
+"hover.video.rawViewingGamut" = "色域 · RAW 表示（埋め込み）";
+"hover.video.crmCustomPictureGamma" = "ガンマ · RAW カスタムピクチャー";
+"hover.video.crmCustomPictureColorSpace" = "色空間 · RAW カスタムピクチャー";
+
+"hover.video.signalTransfer" = "ガンマ · 信号伝達特性";
+"hover.video.signalPrimaries" = "色の三原色 · 信号";

@@ -46,6 +46,8 @@ struct DisplaySettingsView: View {
             DisplayToggleSpec("settings.display.video.resolution", icon: IconManager.Video.resolution, \.showVideoResolution, gatedBy: \.showVideo),
             DisplayToggleSpec("settings.display.video.codec", icon: IconManager.Video.codec, \.showVideoCodec, gatedBy: \.showVideo),
             DisplayToggleSpec("settings.display.video.framerate", icon: IconManager.Video.frameRate, \.showVideoFrameRate, gatedBy: \.showVideo),
+            DisplayToggleSpec("hover.video.Gamma", icon: "slider.horizontal.3", \.showVideoGamma, gatedBy: \.showVideo),
+            DisplayToggleSpec("settings.video.gamutPrimaries", icon: "slider.horizontal.3", \.showVideoGamut, gatedBy: \.showVideo),
             DisplayToggleSpec("settings.display.video.bitrate", icon: IconManager.Video.bitrate, \.showVideoBitrate, gatedBy: \.showVideo),
         ]),
         DisplaySection(titleKey: "settings.display.audio", hintKey: "settings.display.audio.hint", rows: [

@@ -206,15 +206,111 @@ nonisolated enum MediaExtractor {
 
     // MARK: - Video Metadata Extraction
 
+    static func inspectionAsset(for url: URL) -> AVURLAsset? {
+        guard (try? QuickTimeMovieMetadata.allowsLocalInspection(url)) == true else { return nil }
+        return AVURLAsset(url: url, options: [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
+    }
+
     static func extractVideoMetadata(from url: URL) async -> VideoMetadata? {
+        guard !Task.isCancelled else { return nil }
+        if url.pathExtension.lowercased() == "crm" {
+            async let metadata: VideoMetadata? = {
+                guard let result=try? CanonCRMCustomPicture.read(url,shouldCancel:{Task.isCancelled}),
+                      !result.gamma.isEmpty || !result.colorSpace.isEmpty else{return nil}
+                return VideoMetadata(duration:nil,resolution:nil,codec:nil,frameRate:nil,bitrate:nil,
+                    videoTracks:nil,audioTracks:nil,hdrFormat:nil,colorPrimaries:nil,transferFunction:nil,
+                    canonCRMCustomPicture:CanonCRMCustomPictureMetadata(gamma:result.gamma,colorSpace:result.colorSpace,
+                        menuVersion:result.menuVersion,gammaComplete:result.gammaComplete,colorSpaceComplete:result.colorSpaceComplete,
+                        trackIndices:result.trackIndices),
+                    chapterCount:nil,subtitleTracks:nil,attachmentCount:nil,containerFormat:"Cinema RAW Light")
+            }()
+            let value = await metadata
+            return Task.isCancelled ? nil : value
+        }
+        if url.pathExtension.lowercased() == "braw" {
+            async let metadata = readBlackmagicViewing(from: url)
+            let value = await metadata
+            return Task.isCancelled ? nil : value
+        }
+        let ext = url.pathExtension.lowercased()
+        // INSV is not sent to AVFoundation: the verified X5 sample is not
+        // accepted there. Expose only fields read from the Insta360 trailer.
+        if ext == "insv" {
+            guard !Task.isCancelled,
+                  let result = try? Insta360ColorMetadata.read(url, shouldCancel: { Task.isCancelled }),
+                  result.recognized else { return nil }
+            guard !Task.isCancelled else { return nil }
+            return metadataOnlyVideoMetadata(goProResult: nil, insta360Result: result,
+                                             containerFormat: "Insta360 INSV")
+        }
         // Check if file is a video by extension
-        let videoExtensions = ["mp4", "mov", "m4v", "avi", "mkv", "flv", "wmv", "webm", "mpeg", "mpg", "3gp", "mts", "m2ts"]
-        guard let ext = url.pathExtension.lowercased() as String?,
-              videoExtensions.contains(ext) else {
+        let videoExtensions = ["mp4", "mov", "qt", "m4v", "avi", "mkv", "flv", "wmv", "webm", "mpeg", "mpg", "3gp", "mts", "m2ts", "mxf"]
+        guard videoExtensions.contains(ext) else {
             return nil
         }
 
-        let asset = AVURLAsset(url: url)
+        // Check the small trailer before asking AVFoundation to inspect the
+        // container. A failed AVFoundation open can still yield color metadata.
+        async let insta360Task: Insta360ColorMetadata.Result? = {
+            guard ext == "mp4", !Task.isCancelled,
+                  let result = try? Insta360ColorMetadata.read(url, shouldCancel: { Task.isCancelled }),
+                  result.recognized else { return nil }
+            return result
+        }()
+        async let goProTask: GoProGPMFColorMetadata.Result? = {
+            guard ext == "mp4", !Task.isCancelled else { return nil }
+            guard let result = try? GoProGPMFColorMetadata.read(url, shouldCancel: { Task.isCancelled }),
+                  !result.globals.isEmpty || !result.tracks.isEmpty else { return nil }
+            return result
+        }()
+        async let djiTask: DJIColorMetadata.Result? = {
+            guard ["mp4", "mov", "qt"].contains(ext), !Task.isCancelled else { return nil }
+            guard let result = try? DJIColorMetadata.read(url, shouldCancel: { Task.isCancelled }),
+                  !result.globals.isEmpty || !result.tracks.isEmpty else { return nil }
+            return result
+        }()
+        guard let asset = inspectionAsset(for: url) else {
+            let goProResult = await goProTask
+            let insta360Result = await insta360Task
+            let djiResult = await djiTask
+            guard !Task.isCancelled else { return nil }
+            return metadataOnlyVideoMetadata(goProResult: goProResult, insta360Result: insta360Result,
+                                             djiResult: djiResult,
+                                             containerFormat: ext == "mov" || ext == "qt" ? "QuickTime Movie" : "MPEG-4")
+        }
+        async let cameraItems: [VideoColorMetadata.Observation] = {
+            guard ["mp4", "mov", "qt", "m4v"].contains(ext) else { return [] }
+            return (try? CameraColorItems.read(url).observations) ?? []
+        }()
+        async let sonyColorMetadataTask = extractSonyColorMetadata(from: url, fileExtension: ext)
+
+        async let canonTask: [VideoColorMetadata.Observation] = {
+            guard ["mp4", "mov", "qt"].contains(ext) else { return [VideoColorMetadata.Observation]() }
+            return (try? CanonAcquisitionMetadata.read(url, shouldCancel: { Task.isCancelled }).observations) ?? []
+        }()
+
+        async let arriTask: [VideoColorMetadata.Observation] = {
+            guard ext == "mov" else { return [VideoColorMetadata.Observation]() }
+            return (try? ARRIRecordedGamma.read(url).values.map {
+                VideoColorMetadata.Observation(origin: .arriQuickTime, field: .gamma, raw: $0)
+            }) ?? []
+        }()
+
+        async let arriMXFTask: [ARRIMXFColorEncoding.Record] = {
+            guard ext == "mxf", let result = try? ARRIMXFColorEncoding.read(url) else { return [ARRIMXFColorEncoding.Record]() }
+            return result.records
+        }()
+
+        async let canonMXFTask: [CanonMXFSignalMetadata.Descriptor] = {
+            guard ext == "mxf", !Task.isCancelled,
+                  let result = try? CanonMXFSignalMetadata.read(url, shouldCancel: { Task.isCancelled }) else { return [CanonMXFSignalMetadata.Descriptor]() }
+            return result.descriptors
+        }()
+
+        async let nikonTask: [VideoColorMetadata.Observation] = {
+            guard ["qt", "mov", "mp4"].contains(ext) else { return [VideoColorMetadata.Observation]() }
+            return NikonPictureControl.read(url)?.observations ?? []
+        }()
 
         // Extract duration. A failed load degrades to no duration, matching the
         // prior guard that ignored non-finite/non-positive values.
@@ -246,7 +342,11 @@ nonisolated enum MediaExtractor {
 
         // Format descriptions of the primary video track, loaded once and reused
         // for codec and HDR detection below.
-        var videoFormatDescriptions: [CMFormatDescription] = []
+        var trackDescriptions: [[CMFormatDescription]] = []
+        for track in videoTracks {
+            trackDescriptions.append((try? await track.load(.formatDescriptions)) ?? [])
+        }
+        let videoFormatDescriptions = trackDescriptions.first ?? []
 
         if let videoTrack = videoTracks.first {
             // Get resolution
@@ -264,7 +364,6 @@ nonisolated enum MediaExtractor {
             }
 
             // Get codec
-            videoFormatDescriptions = (try? await videoTrack.load(.formatDescriptions)) ?? []
             if let formatDescription = videoFormatDescriptions.first {
                 let codecType = CMFormatDescriptionGetMediaSubType(formatDescription)
                 let codecString = fourCCToString(codecType)
@@ -289,70 +388,38 @@ nonisolated enum MediaExtractor {
         }
 
         // Extract HDR information
-        var hdrFormat: String? = nil
         var colorPrimaries: String? = nil
         var transferFunction: String? = nil
-
-        if let formatDescription = videoFormatDescriptions.first {
-
-            // Get color primaries
-            if let primaries = CMFormatDescriptionGetExtension(formatDescription, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String {
-                switch primaries {
-                case "ITU_R_709_2":
-                    colorPrimaries = "BT.709"
-                case "ITU_R_2020":
-                    colorPrimaries = "BT.2020"
-                case "P3_D65", "P3_DCI":
-                    colorPrimaries = "P3"
-                default:
-                    colorPrimaries = primaries
-                }
-            }
-
-            // Get transfer function to determine HDR type
-            if let transfer = CMFormatDescriptionGetExtension(formatDescription, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String {
-                switch transfer {
-                case "ITU_R_709_2", "ITU_R_601_4":
-                    transferFunction = "SDR"
-                case "SMPTE_ST_2084_PQ":
-                    transferFunction = "PQ"
-                case "ITU_R_2100_HLG", "ARIB_STD_B67":
-                    transferFunction = "HLG"
-                default:
-                    transferFunction = transfer
-                }
-            }
-
-            // Determine HDR format based on codec and transfer function
-            if transferFunction == "PQ" || transferFunction == "HLG" {
-                // Check for Dolby Vision across the already-loaded video tracks'
-                // format descriptions.
-                var hasDolbyVision = false
-                for track in videoTracks {
-                    let formats = (try? await track.load(.formatDescriptions)) ?? []
-                    let trackHasDolbyVision = formats.contains { desc in
-                        let codecType = CMFormatDescriptionGetMediaSubType(desc)
-                        // Dolby Vision codec types: dvh1, dvhe, dva1, dvav
-                        let codecStr = fourCCToString(codecType)
-                        return codecStr.hasPrefix("dvh") || codecStr.hasPrefix("dva")
-                    }
-                    if trackHasDolbyVision {
-                        hasDolbyVision = true
-                        break
-                    }
-                }
-
-                if hasDolbyVision {
-                    hdrFormat = "Dolby Vision"
-                } else if transferFunction == "HLG" {
-                    hdrFormat = "HLG"
-                } else if transferFunction == "PQ" {
-                    hdrFormat = "HDR10"
-                }
-            } else {
-                hdrFormat = "SDR"
+        let sonyColorMetadata = await sonyColorMetadataTask
+        let goProResult = await goProTask
+        let insta360Result = await insta360Task
+        let djiResult = await djiTask
+        let coreMediaColorMetadata = CoreMediaLogMetadata.extract(tracks: trackDescriptions, sony: sonyColorMetadata, nikon: await nikonTask,
+                                                               canon: await canonTask,
+                                                               cameraItems: await cameraItems + arriTask,
+                                                               arriMXF: await arriMXFTask, canonMXF: await canonMXFTask)
+        let (goProObservations, goProSummaryOrigins) = goProColorObservations(goProResult)
+        let captureColorMetadata = combinedColorMetadata(coreMedia: coreMediaColorMetadata,
+                                                          goProResult: goProResult,
+                                                          insta360Result: insta360Result,
+                                                          djiResult: djiResult,
+                                                          goProObservations: goProObservations,
+                                                          goProSummaryOrigins: goProSummaryOrigins)
+        guard !Task.isCancelled else { return nil }
+        if ext == "mxf", videoTrackCount == 0,
+           captureColorMetadata?.observations.contains(where: { if case .arriMXF = $0.origin { true } else if case .canonMXFSignal = $0.origin { true } else { false } }) != true {
+            return nil
+        }
+        if let primaries = captureColorMetadata?.values(.primaries).first {
+            switch primaries.raw {
+            case "P3_D65", "P3_DCI": colorPrimaries = "P3"
+            default: colorPrimaries = primaries.normalized ?? primaries.raw
             }
         }
+        if let transfer = captureColorMetadata?.values(.transfer).first {
+            transferFunction = transfer.normalized ?? transfer.raw
+        }
+        let hdrFormat = CoreMediaLogMetadata.hdrFormat(tracks: trackDescriptions, color: captureColorMetadata)
 
         // Determine container format
         var containerFormat: String? = nil
@@ -420,13 +487,153 @@ nonisolated enum MediaExtractor {
             hdrFormat: hdrFormat,
             colorPrimaries: colorPrimaries,
             transferFunction: transferFunction,
+            colorMetadata: captureColorMetadata,
+            goProGPMF: goProResult,
+            insta360: insta360Result,
+            djiColor: djiResult,
             chapterCount: chapterCount,
             subtitleTracks: subtitleTracks,
             attachmentCount: attachmentCount,
             containerFormat: containerFormat
         )
-
         return metadata.hasData ? metadata : nil
+    }
+
+    private static func goProColorObservations(_ result: GoProGPMFColorMetadata.Result?)
+        -> ([VideoColorMetadata.Observation], Set<VideoColorMetadata.Origin>) {
+        guard let result else { return ([], []) }
+        var observations: [VideoColorMetadata.Observation] = []
+        var summaryOrigins = Set<VideoColorMetadata.Origin>()
+        for global in result.globals {
+            let origin = VideoColorMetadata.Origin.goProGlobal
+            let items = global.items.filter { $0.key == "PTCL" }
+            for item in items {
+                observations.append(VideoColorMetadata.Observation(origin: origin,
+                    field: ["LOG", "GPLOG2"].contains(item.text) ? .gamma : .colorMode, raw: item.text))
+            }
+            if global.complete && !items.isEmpty { summaryOrigins.insert(origin) }
+        }
+        for track in result.tracks {
+            let origin = VideoColorMetadata.Origin.goProTimed(track: track.index, complete: track.complete)
+            for record in track.records {
+                observations.append(VideoColorMetadata.Observation(origin: origin,
+                    field: ["LOG", "GPLOG2"].contains(record.raw) ? .gamma : .colorMode, raw: record.raw))
+            }
+            if track.complete && !track.records.isEmpty { summaryOrigins.insert(origin) }
+        }
+        return (observations, summaryOrigins)
+    }
+
+    private static func insta360ColorObservations(_ result: Insta360ColorMetadata.Result?)
+        -> ([VideoColorMetadata.Observation], Set<VideoColorMetadata.Origin>) {
+        guard let result, result.recognized else { return ([], []) }
+        let origin = VideoColorMetadata.Origin.insta360Trailer(version: result.version ?? 0, indexed: result.indexed)
+        let observations = result.observations.compactMap { item -> VideoColorMetadata.Observation? in
+            let field: VideoColorMetadata.Field
+            let raw: String
+            switch item.field {
+            case "gamma_mode":
+                field = .gamma
+                raw = item.text ?? String(decoding: item.bytes, as: UTF8.self)
+            case "ColorMode":
+                field = .colorMode
+                raw = item.number.map(String.init) ?? String(decoding: item.bytes, as: UTF8.self)
+            case "VideoColorSpace":
+                field = .videoColorSpace
+                raw = item.number.map(String.init) ?? String(decoding: item.bytes, as: UTF8.self)
+            default: return nil // Model and firmware remain in the full parser result.
+            }
+            return VideoColorMetadata.Observation(origin: origin, field: field, raw: raw)
+        }
+        return (observations, result.complete ? [origin] : [])
+    }
+
+    private static func djiColorObservations(_ result: DJIColorMetadata.Result?)
+        -> ([VideoColorMetadata.Observation], Set<VideoColorMetadata.Origin>) {
+        guard let result else { return ([], []) }
+        var observations: [VideoColorMetadata.Observation] = []
+        var summaryOrigins = Set<VideoColorMetadata.Origin>()
+        let allowSummary = result.failure == nil && (result.colorConsensusMode != nil || result.conflicting)
+        for global in result.globals {
+            let origin = VideoColorMetadata.Origin.djiQuickTime
+            observations.append(VideoColorMetadata.Observation(origin: origin, field: .gamma, raw: global.raw))
+            if allowSummary, global.mode != nil { summaryOrigins.insert(origin) }
+        }
+        for track in result.tracks where track.kind != "dbgi" {
+            let schema = track.headers.first?.schema ?? "unknown"
+            let origin = VideoColorMetadata.Origin.djiMetadata(schema: schema, track: track.index, complete: track.scanComplete)
+            for item in track.observations {
+                let field: VideoColorMetadata.Field = (item.raw == 0 || item.raw == 1) ? .colorMode : .gamma
+                observations.append(VideoColorMetadata.Observation(origin: origin, field: field, raw: String(item.raw)))
+            }
+            if allowSummary, track.scanComplete, track.supported, track.declarationAtStart,
+               !track.observations.isEmpty, track.observations.allSatisfy({ $0.mode != nil }) {
+                summaryOrigins.insert(origin)
+            }
+        }
+        return (observations, summaryOrigins)
+    }
+
+    private static func combinedColorMetadata(coreMedia: VideoColorMetadata?,
+                                              goProResult: GoProGPMFColorMetadata.Result?,
+                                              insta360Result: Insta360ColorMetadata.Result?,
+                                              djiResult: DJIColorMetadata.Result? = nil,
+                                              goProObservations: [VideoColorMetadata.Observation],
+                                              goProSummaryOrigins: Set<VideoColorMetadata.Origin>) -> VideoColorMetadata? {
+        let (instaObservations, instaSummaryOrigins) = insta360ColorObservations(insta360Result)
+        let (djiObservations, djiSummaryOrigins) = djiColorObservations(djiResult)
+        let additions = goProObservations + instaObservations + djiObservations
+        let origins = goProSummaryOrigins.union(instaSummaryOrigins).union(djiSummaryOrigins)
+        let goProTimedComplete = goProResult.map { $0.timedFailure == nil && $0.tracks.allSatisfy(\.complete) } ?? true
+        if let coreMedia {
+            return coreMedia.adding(additions, summaryOrigins: origins,
+                                    goProTimedComplete: goProTimedComplete,
+                                    insta360CaptureMode: insta360Result?.consensusMode)
+        }
+        return VideoColorMetadata(observations: additions, summaryOrigins: origins,
+                                  goProTimedComplete: goProTimedComplete,
+                                  insta360CaptureMode: insta360Result?.consensusMode)
+    }
+
+    private static func metadataOnlyVideoMetadata(goProResult: GoProGPMFColorMetadata.Result?,
+                                                   insta360Result: Insta360ColorMetadata.Result?,
+                                                   djiResult: DJIColorMetadata.Result? = nil,
+                                                   containerFormat: String) -> VideoMetadata? {
+        guard goProResult != nil || insta360Result?.recognized == true || djiResult?.colorConsensusMode != nil else { return nil }
+        let (goProObservations, goProOrigins) = goProColorObservations(goProResult)
+        let color = combinedColorMetadata(coreMedia: nil, goProResult: goProResult,
+                                          insta360Result: insta360Result,
+                                          djiResult: djiResult,
+                                          goProObservations: goProObservations,
+                                          goProSummaryOrigins: goProOrigins)
+        return VideoMetadata(duration: nil, resolution: nil, codec: nil, frameRate: nil, bitrate: nil,
+            videoTracks: nil, audioTracks: nil, hdrFormat: nil, colorPrimaries: nil, transferFunction: nil,
+            colorMetadata: color, goProGPMF: goProResult, insta360: insta360Result, djiColor: djiResult,
+            chapterCount: nil, subtitleTracks: nil, attachmentCount: nil, containerFormat: containerFormat)
+    }
+
+    private static func readBlackmagicViewing(from url: URL) -> VideoMetadata? {
+        guard let result = try? QuickTimeMovieMetadata.read(url, keys: ["viewing_gamma", "viewing_gamut"]),
+              !result.fields.isEmpty else { return nil }
+        let sidecar = url.deletingPathExtension().appendingPathExtension("sidecar")
+        var video = VideoMetadata(duration: nil, resolution: nil, codec: nil, frameRate: nil,
+                                  bitrate: nil, videoTracks: nil, audioTracks: nil, hdrFormat: nil,
+                                  colorPrimaries: nil, transferFunction: nil, chapterCount: nil,
+                                  subtitleTracks: nil, attachmentCount: nil, containerFormat: "Blackmagic RAW")
+        video.rawViewing = BlackmagicRAWViewing(gamma: result.fields["viewing_gamma"] ?? [],
+                                               gamut: result.fields["viewing_gamut"] ?? [],
+                                               sidecarPresent: FileManager.default.fileExists(atPath: sidecar.path))
+        return video
+    }
+
+    /// Sony NRTM is currently defined only for ISO BMFF inputs in this
+    /// integration. Parsing is cached and runs in a child task.
+    private static func extractSonyColorMetadata(from url: URL, fileExtension: String) async -> VideoColorMetadata? {
+        guard ["mp4", "mov", "m4v", "3gp"].contains(fileExtension) else { return nil }
+        guard let values = await SonyNRTMParser.extract(from: url), values.nrtmMetadataFound else { return nil }
+        return VideoColorMetadata(sonyGammaValues: values.gamma,
+                                  sonyGamutValues: values.gamut,
+                                  codingEquations: values.codingEquations)
     }
 
     // MARK: - Audio Metadata Extraction
@@ -439,7 +646,7 @@ nonisolated enum MediaExtractor {
             return nil
         }
 
-        let asset = AVURLAsset(url: url)
+        guard let asset = inspectionAsset(for: url) else { return nil }
 
         // Extract common metadata
         var title: String? = nil
