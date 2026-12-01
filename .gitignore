@@ -136,3 +136,6 @@ Temporary Items
 # Development planning files
 PROPOSED_PLAN.md
 .omx/
+
+# Local diagnostic output and development builds
+/work/
