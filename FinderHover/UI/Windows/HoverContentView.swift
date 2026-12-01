@@ -284,7 +284,7 @@ struct HoverContentView: View {
     private var videoSection: AnyView? {
         guard settings.showVideo, let video = fileInfo.videoMetadata else { return nil }
         let duration = settings.showVideoDuration ? video.duration : nil
-        let hdr = settings.showVideoHDR ? video.hdrFormat.flatMap { $0 == "SDR" ? nil : $0 } : nil
+        let hdr = settings.showVideoGamma ? video.hdrFormat.flatMap { $0 == "SDR" ? nil : $0 } : nil
         let specs = [
             settings.showVideoResolution ? Spec(video.resolution, "hover.video.resolution") : nil,
             settings.showVideoFrameRate ? Spec(video.frameRate, "hover.video.framerate") : nil,
@@ -302,8 +302,27 @@ struct HoverContentView: View {
             video.attachmentCount.flatMap { $0 > 0 ? countText("hover.v2.attachments", $0) : nil }
         ].compactMap { $0 }.joined(separator: " · ")
         var fields = FieldList()
-        fields.add("hover.v2.colorPrimaries", video.colorPrimaries)
-        fields.add("hover.v2.transferFunction", video.transferFunction)
+        if let raw = video.rawViewing {
+            fields.add("hover.video.rawViewingGamma", raw.display(raw.gamma), when: settings.showVideoGamma)
+            fields.add("hover.video.rawViewingGamut", raw.display(raw.gamut), when: settings.showVideoGamut)
+        } else {
+            let cp = video.canonCRMCustomPicture
+            let color = video.colorMetadata
+            let transfer = color == nil && video.transferFunction != "SDR" ? video.transferFunction : nil
+            let gamma = color?.gammaPresentation
+            if let value = cp?.presentation(cp?.gamma ?? []) {
+                fields.add("hover.video.crmCustomPictureGamma", value, when: settings.showVideoGamma)
+            } else {
+                fields.add(gamma?.labelKey ?? "hover.video.signalTransfer", gamma?.value ?? transfer, when: settings.showVideoGamma)
+            }
+            let gamut = color?.gamutPresentation
+            let fallbackPrimaries = color == nil ? video.colorPrimaries : nil
+            if let value = cp?.presentation(cp?.colorSpace ?? [], colorSpace: true) {
+                fields.add("hover.video.crmCustomPictureColorSpace", value, when: settings.showVideoGamut)
+            } else {
+                fields.add(gamut?.labelKey ?? "hover.video.signalPrimaries", gamut?.value ?? fallbackPrimaries, when: settings.showVideoGamut)
+            }
+        }
 
         guard duration != nil || hdr != nil || !specs.isEmpty || !tracks.isEmpty || !fields.isEmpty else { return nil }
         return AnyView(VStack(alignment: .leading, spacing: spacing) {

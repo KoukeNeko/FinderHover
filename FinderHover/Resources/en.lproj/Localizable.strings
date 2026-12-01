@@ -814,7 +814,7 @@
 "hover.v2.frontmatter" = "%@ frontmatter";
 "hover.v2.fontSample" = "The quick brown fox jumps over the lazy dog";
 "hover.v2.colorSpace" = "Color Space";
-"hover.v2.colorPrimaries" = "Color Primaries";
+"hover.v2.colorPrimaries" = "Color primaries";
 "hover.v2.transferFunction" = "Transfer Function";
 "hover.v2.albumArtist" = "Album Artist";
 "hover.v2.dataFork" = "Data Fork";
@@ -824,3 +824,23 @@
 "hover.v2.hidden" = "Hidden";
 "settings.display.off" = "Off";
 "settings.behavior.preview.delay" = "Appears after %.1f s";
+
+// Video capture color metadata
+"hover.video.Gamma" = "Gamma / Log profile";
+"hover.video.Gamut" = "Color gamut";
+"hover.video.colorMode" = "Color mode · GoPro";
+"hover.video.insta360ColorMode" = "Color mode · Insta360";
+"hover.video.goProGamma" = "Gamma / Log profile · GoPro setting";
+"hover.video.gammaLook" = "Gamma · Look";
+"hover.video.primariesLook" = "Primaries · Look";
+"hover.video.gammaCaptureLook" = "Gamma / Log profile · Capture / Look";
+"hover.video.gamutCaptureLook" = "Color gamut · Capture / Look primaries";
+"settings.video.gamutPrimaries" = "Color gamut / Color primaries";
+
+"hover.video.rawViewingGamma" = "Gamma · RAW viewing (embedded)";
+"hover.video.rawViewingGamut" = "Gamut · RAW viewing (embedded)";
+"hover.video.crmCustomPictureGamma" = "Gamma · RAW Custom Picture";
+"hover.video.crmCustomPictureColorSpace" = "Color space · RAW Custom Picture";
+
+"hover.video.signalTransfer" = "Gamma · Signal transfer";
+"hover.video.signalPrimaries" = "Primaries · Signal";
