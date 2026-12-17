@@ -40,20 +40,27 @@ import Foundation
         var chunks = false
         var badMapping = false
         var external = false
+        var secondType: String?
+        var selected: UInt64 = 1
+        var switchDescription = false
     }
     static func movie(_ tracks: [FixtureTrack], fragmented: Bool = false, badSize: Bool = false) -> Data {
         let payload = tracks.flatMap(\.samples).reduce(Data(), +)
         func moov(_ start: UInt64) -> Data {
             var cursor = start, content = Data()
             for t in tracks {
-                let stsd = box("stsd", be(0) + be(1) + box(t.type, Data(repeating: 0, count: 6) + be(1, 2) + be(0)))
+                let entry = Data(repeating: 0, count: 6) + be(1, 2) + be(0)
+                let extra = t.secondType.map { box($0, entry) } ?? Data()
+                let stsd = box("stsd", be(0) + be(extra.isEmpty ? 1 : 2) + box(t.type, entry) + extra)
                 let count = t.declaredCount ?? t.samples.count
                 let sz = box("stsz", be(0) + be(t.fixed ? UInt64(t.samples[0].count) : 0) + be(UInt64(count)) +
                     (t.fixed ? Data() : t.samples.map { be(UInt64($0.count)) }.reduce(Data(), +)))
                 var positions = [cursor + t.offsetAdjustment]
                 if t.chunks { for s in t.samples.dropLast() { positions.append(positions.last! + UInt64(s.count)) } }
                 let co = box(t.co64 ? "co64" : "stco", be(0) + be(UInt64(positions.count)) + positions.map { be($0, t.co64 ? 8 : 4) }.reduce(Data(), +))
-                let sc = box("stsc", be(0) + be(1) + be(t.badMapping ? 0 : 1) + be(t.chunks ? 1 : UInt64(t.samples.count)) + be(1))
+                let firstRun = be(t.badMapping ? 0 : 1) + be(t.chunks ? 1 : UInt64(t.samples.count)) + be(t.selected)
+                let secondRun = t.switchDescription ? be(2) + be(1) + be(2) : Data()
+                let sc = box("stsc", be(0) + be(t.switchDescription ? 2 : 1) + firstRun + secondRun)
                 let refs = box("dinf", box("dref", be(0) + be(1) + box("url ", be(t.external ? 0 : 1))))
                 let minf = box("minf", refs + box("stbl", stsd + sz + sc + co))
                 let handler = box("hdlr", be(0) + be(0) + Data("meta".utf8))
@@ -128,6 +135,31 @@ import Foundation
         check(multi.conflicting && multi.tracks.count == 2 && multi.consensusMode == nil, "multiple tracks")
         let multiError = try read(movie([.init(samples: [sample(19)]), .init(samples: [Data([0x80])])]))
         check(multiError.tracks[0].observations.count == 1 && multiError.consensusMode == nil, "second track error")
+        for index in [UInt64(1), 2] {
+            let selected = try read(movie([.init(samples: [sample(19)], type: index == 1 ? "djmd" : "dbgi",
+                                                  secondType: index == 1 ? "dbgi" : "djmd", selected: index)]))
+            check(selected.tracks.first?.kind == "djmd" && selected.colorConsensusMode == "D-Log M",
+                  "Unused dbgi hid djmd: \(selected.tracks.first?.kind ?? "missing")")
+        }
+        let opaque = try read(movie([.init(samples: [Data([255])], secondType: "dbgi", selected: 2)]))
+        check(opaque.tracks.first?.kind == "dbgi" && opaque.tracks.first?.samplesRead == 0, "Only dbgi selected")
+        for track in [FixtureTrack(samples: [sample(19), Data([255])], chunks: true, secondType: "dbgi", switchDescription: true),
+                      FixtureTrack(samples: [sample(19)], secondType: "dbgi", selected: 3)] {
+            let unresolved = try read(movie([.init(samples: [sample(2)]), track]))
+            check(unresolved.tracks.last?.scanComplete == false && unresolved.colorConsensusMode == nil,
+                  "Mixed or invalid stsc blocks consensus")
+        }
+        for count in [32768, 32769] {
+            let opaqueTrack = FixtureTrack(samples: Array(repeating: Data([255]), count: count), type: "dbgi", chunks: true)
+            let colorTrack = FixtureTrack(samples: [sample(19)])
+            for order in [[opaqueTrack, colorTrack], [colorTrack, opaqueTrack]] {
+                let parsed = try read(movie(order))
+                check(parsed.colorConsensusMode == "D-Log M" && parsed.tracks.first { $0.kind == "dbgi" }?.samplesRead == 0,
+                      "Variable debug sizes are independent of color sample budget")
+            }
+        }
+        let invalidDebug = try read(movie([.init(samples: [sample(19)]), .init(samples: [Data([255])], type: "dbgi", offsetAdjustment: 1)]))
+        check(invalidDebug.colorConsensusMode == nil && invalidDebug.tracks.last?.kind == "unresolved", "Invalid debug extent")
         let debug = try read(movie([.init(samples: [sample(19)]), .init(samples: [Data([0xff])], type: "dbgi")]))
         check(debug.tracks[1].samplesRead == 0 && debug.consensusMode == nil, "dbgi is opaque and blocks whole-file consensus")
         check(try read(movie([.init(samples: [sample(19)], type: "abcd")])).tracks.isEmpty, "non-DJI metadata")
@@ -149,7 +181,7 @@ import Foundation
         let baseline = try one(sample(19))
         limited = .init(); limited.bytes = baseline.bytesRead + 12
         let budgetAfter = try read(movie([.init(samples: [sample(19), sample(2)])]), limits: limited)
-        check(budgetAfter.tracks[0].observations.count == 1 && budgetAfter.consensusMode == nil, "budget after validated observation")
+        check(budgetAfter.tracks[0].observations.count == 1 && budgetAfter.consensusMode == nil && budgetAfter.colorConsensusMode == nil, "budget after validated observation")
         let valid = movie([.init(samples: [sample(19)])])
         for n in [0, 4, valid.count - 1] { check(try read(Data(valid.prefix(n))).consensusMode == nil, "truncated file") }
         check(try read(valid + Data([0,0,0])).failure != nil, "trailing box truncation")
@@ -230,6 +262,7 @@ import Foundation
         let longUnsupported = try read(movie([.init(samples: [sample(19, schema: "dvtm_wm169.proto")] + Array(repeating: frameOnly, count: 4100))]))
         check(longUnsupported.colorConsensusMode == nil && longUnsupported.tracks[0].failure == "budget",
               "unsupported schema stops at 4096 sample budget")
+        let syntheticChecks = checks
         // Optional public raw-stream prefix, not a complete MOV or a known-profile fixture.
         if let path = ProcessInfo.processInfo.environment["FH_DJI_ACTION6_INITIAL_ENVELOPE"] {
             let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
@@ -237,7 +270,7 @@ import Foundation
             check(r.tracks[0].headers.first?.schema == "dvtm_ac206.proto", "public Action6 header")
             check(r.tracks[0].observations.first?.raw == 0 && r.tracks[0].observations.first?.defaulted == true, "public Action6 empty ColorMode")
         }
-        print("PASS DJI: \(checks) checks (95 synthetic; optional external checks counted separately when enabled)")
+        print("PASS DJI: \(checks) checks (\(syntheticChecks) synthetic; optional external checks counted separately when enabled)")
         for path in CommandLine.arguments.dropFirst() {
             let source = URL(fileURLWithPath: path), start = Date()
             let result = try DJIColorMetadata.read(source)

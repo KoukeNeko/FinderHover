@@ -107,6 +107,9 @@ nonisolated enum DJIColorMetadata {
         }
     }
     struct Limits {
+        #if FINDERHOVER_TEST_READS
+        var didRead: ((Range<UInt64>) -> Void)?
+        #endif
         var bytes = 4 * 1024 * 1024
         var samples = 4096
         var supportedSamples = 32_768
@@ -142,6 +145,9 @@ nonisolated enum DJIColorMetadata {
             guard count <= limits.bytes - bytesRead else { throw Invalid.budget }
             try file.seek(toOffset: offset)
             guard let data = try file.read(upToCount: count), data.count == count else { throw Invalid.structure }
+            #if FINDERHOVER_TEST_READS
+            limits.didRead?(offset..<(offset + UInt64(count)))
+            #endif
             bytesRead += count
             return data
         }
@@ -168,14 +174,16 @@ nonisolated enum DJIColorMetadata {
             return matches[0]
         }
         var maxSamples: Int { limits.samples < 4096 ? limits.samples : max(limits.samples, limits.supportedSamples) }
-        mutating func table(_ box: Box, stride: Int, prefix: Int = 8) throws -> Data {
+        mutating func table(_ box: Box, stride: Int, prefix: Int = 8, debugTable: Bool = false) throws -> Data {
             guard box.payload.count >= prefix else { throw Invalid.structure }
             let h = try bytes(box.payload.lowerBound, prefix)
             let n = Int(number(h, prefix - 4, 4))
             guard h.prefix(4).allSatisfy({ $0 == 0 }),
                   n <= (box.payload.count - prefix) / stride,
                   prefix + n * stride == box.payload.count else { throw Invalid.structure }
-            guard n <= maxSamples else { throw Invalid.budget }
+            // Opaque debug tracks can have one chunk per sample. Bound their
+            // structural tables independently (at most 768 KiB per stsc).
+            guard n <= (debugTable ? 65_536 : maxSamples) else { throw Invalid.budget }
             return try bytes(box.payload.lowerBound + UInt64(prefix), n * stride)
         }
     }
@@ -332,17 +340,7 @@ nonisolated enum DJIColorMetadata {
                     let sh = try r.bytes(stsd.payload.lowerBound, 8)
                     let descriptions = try r.boxes(stsd.payload.lowerBound + 8..<stsd.payload.upperBound)
                     guard descriptions.contains(where: { [0x646a6d64, 0x64626769].contains($0.type) }) else { continue }
-                    track.kind = descriptions.contains(where: { $0.type == 0x64626769 }) ? "dbgi" : "djmd"
                     guard sh.prefix(4).allSatisfy({ $0 == 0 }), number(sh, 4, 4) == descriptions.count else { throw Invalid.structure }
-                    if track.kind == "dbgi" {
-                        track.failure = "dbgi schema not supported; payload not read"
-                        tracks.append(track); continue
-                    }
-                    for d in descriptions {
-                        guard d.type == 0x646a6d64, d.payload.count >= 8 else { throw Invalid.structure }
-                        let entry = try r.bytes(d.payload.lowerBound, 8)
-                        guard entry.prefix(6).allSatisfy({ $0 == 0 }), number(entry, 6, 2) == 1 else { throw Invalid.externalData }
-                    }
                     // Resolve dref if present; external URLs cannot authorize a
                     // read of unrelated bytes in this local file.
                     for dinf in ic where dinf.type == 0x64696e66 {
@@ -355,6 +353,10 @@ nonisolated enum DJIColorMetadata {
                               number(try r.bytes(refs[0].payload.lowerBound, 4), 0, 4) == 1 else { throw Invalid.externalData }
                     }
                     try readSamples(tables, descriptions: descriptions, mdats: mdats, track: &track, reader: &r)
+                    if track.kind == "dbgi" {
+                        track.failure = "dbgi schema not supported; payload not read"
+                        tracks.append(track); continue
+                    }
                     track.scanComplete = !fragmented
                     if fragmented { track.failure = "fragmented metadata not covered" }
                 } catch is CancellationError { throw CancellationError() }
@@ -440,26 +442,74 @@ nonisolated enum DJIColorMetadata {
         let fixed = Int(number(h, 4, 4)), count = Int(number(h, 8, 4))
         track.sampleCount = count
         guard h.prefix(4).allSatisfy({ $0 == 0 }), count > 0 else { throw Invalid.structure }
-        let maxSamples = r.limits.samples < 4096 ? r.limits.samples : max(r.limits.samples, r.limits.supportedSamples)
-        guard count <= maxSamples - r.samplesRead else { throw Invalid.budget }
-        let sizes: Data
-        if fixed == 0 { sizes = try r.table(sizesBox, stride: 4, prefix: 12) }
-        else { guard sizesBox.payload.count == 12 else { throw Invalid.structure }; sizes = Data() }
+        guard fixed == 0 || sizesBox.payload.count == 12 else { throw Invalid.structure }
         let ob = tables.filter { $0.type == 0x7374636f || $0.type == 0x636f3634 }
         guard ob.count == 1 else { throw Invalid.structure }
         let width = ob[0].type == 0x7374636f ? 4 : 8
-        let offsets = try r.table(ob[0], stride: width)
-        let mapping = try r.table(r.unique(0x73747363, tables), stride: 12)
+        let hasDebug = descriptions.contains { $0.type == 0x64626769 }
+        let offsets = try r.table(ob[0], stride: width, debugTable: hasDebug)
+        let mapping = try r.table(r.unique(0x73747363, tables), stride: 12, debugTable: hasDebug)
         let chunks = offsets.count / width
         guard chunks > 0, !mapping.isEmpty else { throw Invalid.structure }
         var entries: [(first: Int, samples: Int)] = []
+        var selected = Set<Int>()
         for i in stride(from: 0, to: mapping.count, by: 12) {
             let first = Int(number(mapping, i, 4)), samples = Int(number(mapping, i + 4, 4)), desc = Int(number(mapping, i + 8, 4))
             guard first >= 1, first <= chunks, first > (entries.last?.first ?? 0), samples > 0, samples <= count,
-                  desc > 0, desc <= descriptions.count, descriptions[desc - 1].type == 0x646a6d64 else { throw Invalid.structure }
+                  desc > 0, desc <= descriptions.count else { throw Invalid.structure }
+            selected.insert(desc - 1)
             entries.append((first, samples))
         }
         guard entries[0].first == 1 else { throw Invalid.structure }
+        // Only stsc runs that cover actual chunks select sample descriptions.
+        // A mixed or unresolved track must never be ignored as debug-only.
+        var remaining = count
+        for (index, entry) in entries.enumerated() {
+            let end = index + 1 < entries.count ? entries[index + 1].first : chunks + 1
+            let span = end - entry.first
+            guard span <= remaining / entry.samples else { throw Invalid.structure }
+            remaining -= span * entry.samples
+        }
+        guard remaining == 0, let first = selected.first else { throw Invalid.structure }
+        let kind = descriptions[first].type
+        guard selected.allSatisfy({ descriptions[$0].type == kind }),
+              kind == 0x646a6d64 || kind == 0x64626769 else { throw Invalid.structure }
+        for index in selected {
+            let d = descriptions[index]
+            guard d.payload.count >= 8 else { throw Invalid.structure }
+            let entry = try r.bytes(d.payload.lowerBound, 8)
+            guard entry.prefix(6).allSatisfy({ $0 == 0 }), number(entry, 6, 2) == 1 else { throw Invalid.externalData }
+        }
+        let debug = kind == 0x64626769
+        if !debug && count > r.maxSamples - r.samplesRead { throw Invalid.budget }
+        let sizes = fixed == 0 ? try r.table(sizesBox, stride: 4, prefix: 12, debugTable: debug) : Data()
+        if debug {
+            // Validate chunk extents without opening the opaque payload. Fixed
+            // sizes take constant time per chunk even for very large stsz counts.
+            var index = 0, run = 0
+            for chunk in 1...chunks {
+                if r.cancel() { throw CancellationError() }
+                if run + 1 < entries.count, entries[run + 1].first == chunk { run += 1 }
+                let offset = number(offsets, (chunk - 1) * width, width)
+                let samples = entries[run].samples
+                // Both factors are unsigned 32-bit stsz/stsc fields.
+                var length = UInt64(fixed) * UInt64(samples)
+                if fixed == 0 {
+                    for i in index..<(index + samples) {
+                        if i.isMultiple(of: 256), r.cancel() { throw CancellationError() }
+                        let size = number(sizes, i * 4, 4)
+                        guard size > 0 else { throw Invalid.structure }
+                        length += size
+                    }
+                }
+                guard mdats.contains(where: { offset >= $0.lowerBound && offset <= $0.upperBound &&
+                    length <= $0.upperBound - offset }) else { throw Invalid.structure }
+                index += samples
+            }
+            track.kind = "dbgi"
+            return
+        }
+        track.kind = "djmd"
         let trackStartSamples = r.samplesRead
         var sampleIndex = 0, mappingIndex = 0
         for chunk in 1...chunks {

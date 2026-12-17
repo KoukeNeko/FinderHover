@@ -169,4 +169,4 @@ nonisolated enum CanonMXFSignalMetadata {
     private static func hex(_ d:Data)->String { d.map{String(format:"%02X",$0)}.joined() }
 }
 private extension Data { nonisolated init?(hex:String){var d=Data(); var i=hex.startIndex; while i<hex.endIndex {let j=hex.index(i,offsetBy:2); guard let b=UInt8(hex[i..<j],radix:16) else{return nil}; d.append(b); i=j}; self=d} }
-private extension CanonMXFSignalMetadata.Field { static var allCases:[Self]{[.transfer,.primaries,.matrix]} }
+private extension CanonMXFSignalMetadata.Field { nonisolated static var allCases:[Self]{[.transfer,.primaries,.matrix]} }

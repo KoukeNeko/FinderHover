@@ -269,6 +269,7 @@ nonisolated struct SonyNRTMColorValues: Sendable, Equatable {
     var gamma: [String] = []
     var gamut: [String] = []
     var codingEquations: [String] = []
+    var rejectedItemCount = 0
     var nrtmMetadataFound = false
     var xmlBoxCount = 0
     var boxCount = 0
@@ -276,24 +277,42 @@ nonisolated struct SonyNRTMColorValues: Sendable, Equatable {
     var topLevelBoxTypes: [String] = []
 }
 
-nonisolated private func childText(_ name: String, in node: XMLNode) -> String? {
-    guard let child = node.children.first(where: { $0.name == name }) else { return nil }
-    let value = child.text.trimmingCharacters(in: .whitespacesAndNewlines)
-    return value.isEmpty ? nil : value
+nonisolated private func itemTexts(_ name: String, in node: XMLNode) -> [String]? {
+    var values = node.attributes[name].map { [$0] } ?? []
+    for child in node.children where child.name == name {
+        guard child.children.isEmpty else { return nil }
+        let value = child.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !value.isEmpty { values.append(value) }
+    }
+    return values
 }
 
 nonisolated private func collectColorValues(from root: XMLNode) -> SonyNRTMColorValues {
     var result = SonyNRTMColorValues()
     func visit(_ node: XMLNode, insideAcquisitionRecord: Bool) {
         let inRecord = insideAcquisitionRecord || node.name == "AcquisitionRecord"
-        if inRecord && node.name == "Item",
-           let key = node.attributes["name"] ?? childText("name", in: node),
-           let value = node.attributes["value"] ?? childText("value", in: node) {
-            switch key {
-            case "CaptureGammaEquation": result.gamma.append(value)
-            case "CaptureColorPrimaries": result.gamut.append(value)
-            case "CodingEquations": result.codingEquations.append(value)
-            default: break
+        if inRecord && node.name == "Item" {
+            // Different names leave no reliable way to associate the values.
+            // Reject the whole association if a scalar contains markup. Never
+            // reinterpret descendants of a malformed value as independent Items.
+            guard let keys = itemTexts("name", in: node), let values = itemTexts("value", in: node) else {
+                result.rejectedItemCount += 1
+                return
+            }
+            let names = Set(keys)
+            // Conflicting names invalidate this whole subtree. An unnamed
+            // container can still hold independent declarations.
+            guard names.count <= 1 else {
+                result.rejectedItemCount += 1
+                return
+            }
+            if let key = names.first {
+                switch key {
+                case "CaptureGammaEquation": result.gamma.append(contentsOf: values)
+                case "CaptureColorPrimaries": result.gamut.append(contentsOf: values)
+                case "CodingEquations": result.codingEquations.append(contentsOf: values)
+                default: break
+                }
             }
         }
         node.children.forEach { visit($0, insideAcquisitionRecord: inRecord) }
@@ -309,7 +328,7 @@ nonisolated private func xmlDocumentData(from box: MP4Box, reader: MP4Reader) th
     }
     var data = try reader.bytes(at: box.payloadStart, count: Int(payloadSize))
     // ISO BMFF 'xml ' is a FullBox: its first four payload bytes are version/flags.
-    if data.count >= 5, data.prefix(4).allSatisfy({ $0 == 0 }), data.dropFirst(4).starts(with: [0x3c]) {
+    if data.count >= 4, data.prefix(4).allSatisfy({ $0 == 0 }) {
         data.removeFirst(4)
     }
     // This Sony box has zero-byte alignment padding after the XML document.
@@ -418,6 +437,7 @@ nonisolated enum SonyNRTMParser {
                     throw ParseFailure.invalid(builder.failure ?? "XML parse failed in box at 0x\(String(xmlBox.start, radix: 16)): \(xmlParser.parserError?.localizedDescription ?? "unknown XML error")")
                 }
                 let fields = collectColorValues(from: root)
+                result.rejectedItemCount += fields.rejectedItemCount
                 result.gamma.append(contentsOf: fields.gamma)
                 result.gamut.append(contentsOf: fields.gamut)
                 result.codingEquations.append(contentsOf: fields.codingEquations)

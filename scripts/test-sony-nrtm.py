@@ -27,7 +27,7 @@ CANON_MXF = ROOT / "FinderHover" / "Core" / "Extractors" / "CanonMXFSignalMetada
 GOPRO_GPMF = ROOT / "FinderHover" / "Core" / "Extractors" / "GoProGPMFColorMetadata.swift"
 INSTA360 = ROOT / "FinderHover" / "Core" / "Extractors" / "Insta360ColorMetadata.swift"
 DJI_COLOR = ROOT / "FinderHover" / "Core" / "Extractors" / "DJIColorMetadata.swift"
-CLI = ROOT / "scripts" / "parse-sony-nrtm.swift"
+
 TARGET = f"{platform.machine()}-apple-macosx14.0"
 
 
@@ -121,12 +121,44 @@ class ParserTests(unittest.TestCase):
             if not xcrun:
                 raise RuntimeError("Apple Swift compiler is unavailable (swiftc/xcrun not found)")
             swiftc = subprocess.check_output([xcrun, "--find", "swiftc"], text=True).strip()
+        # Compile the real parser with a fixture-only entry point. No local CLI required.
+        driver = root / "SonyFixture.swift"
+        driver.write_text(r'''import Foundation
+@main struct SonyFixture {
+    static func main() {
+        var result = SonyNRTMColorValues()
+        var failed = false
+        do {
+            result = try SonyNRTMParser.parse(url: URL(fileURLWithPath: CommandLine.arguments[1]))
+        } catch {
+            print("ERROR: \(error)")
+            failed = true
+        }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: CommandLine.arguments[1])
+        if let size = attributes?[.size] { print("File size: \(size)") }
+        print("Top-level boxes: \(result.topLevelBoxTypes.joined(separator: ", "))")
+        if !result.nrtmMetadataFound { print("no meta box with handler nrtm found") }
+        else if result.xmlBoxCount == 0 { print("nrtm meta found, but no direct 'xml ' box") }
+        for (label, values) in [("CaptureGammaEquation (gamma)", result.gamma),
+                                ("CaptureColorPrimaries (gamut/primaries)", result.gamut),
+                                ("CodingEquations", result.codingEquations)] {
+            if values.isEmpty { print("\(label): MISSING") }
+            for (index, value) in values.enumerated() {
+                let suffix = values.count > 1 ? " [\(index + 1)]" : ""
+                print("\(label)\(suffix): \(value)")
+            }
+            if Set(values).count > 1 { print("WARNING: conflicting \(label)") }
+        }
+        if failed { exit(1) }
+        print("read \(result.bytesRead) bytes; mdat and unknown payloads were skipped")
+    }
+}''', encoding="utf-8")
         command = [
             swiftc,
             "-swift-version", "5", "-default-isolation", "MainActor",
             "-target", TARGET,
             "-module-cache-path", str(module_cache),
-            str(PARSER.with_name("RegularMetadataFile.swift")), str(PARSER), str(CLI),
+            str(PARSER.with_name("RegularMetadataFile.swift")), str(PARSER), str(driver),
             "-o", str(cls.binary),
         ]
         result = subprocess.run(command, text=True, capture_output=True, timeout=120)
@@ -159,8 +191,12 @@ struct SonyModelIntegration {
                                   colorPrimaries: nil, transferFunction: nil, colorMetadata: color,
                                   chapterCount: nil, subtitleTracks: nil, attachmentCount: nil,
                                   containerFormat: nil)
+        print("REJECTED_ITEMS=\(values.rejectedItemCount)")
         print("HAS_DATA=\(video.hasData)")
         print("HDR=\(video.hdrFormat ?? "nil")")
+        print("GAMMA_DISPLAY=\(video.colorMetadata?.gammaPresentation?.value ?? "missing")")
+        print("GAMUT_DISPLAY=\(video.colorMetadata?.gamutPresentation?.value ?? "missing")")
+        print("GAMMA_CONFLICT=\(color?.state(.gamma) == .conflict)")
         print("GAMMA_RAW=\(color?.gamma?.originalValues.joined(separator: "|") ?? "missing")")
         print("GAMMA_CLASS=\(color?.gamma?.classification?.rawValue ?? "unknown")")
         print("GAMUT_RAW=\(color?.gamut?.originalValues.joined(separator: "|") ?? "missing")")
@@ -302,6 +338,88 @@ struct SonyModelIntegration {
         output = self.run_fixture(mp4(nrtm_meta(None)))
         self.assertIn("nrtm meta found, but no direct 'xml ' box", output)
         self.assertIn("CaptureGammaEquation (gamma): MISSING", output)
+
+    def test_fullbox_xml_prefix(self) -> None:
+        xml = xml_document([sony_item("CaptureGammaEquation", "s-log3-cine")])
+        for prefix in (b"", b"  ", b"\n", b"\xef\xbb\xbf"):
+            with self.subTest(prefix=prefix):
+                self.assertIn("GAMMA_CLASS=sonySLog3", self.run_model(mp4(nrtm_meta(prefix + xml))))
+        self.run_fixture(mp4(nrtm_meta(b"garbage" + xml)), exit_code=1)
+
+    def test_ambiguous_item_prunes_only_its_subtree(self) -> None:
+        nested = '<Item name="CaptureGammaEquation" value="s-log3"/>'
+        other = '<name>CodingEquations</name>'
+        gamut = '<Item name="CaptureColorPrimaries" value="s-gamut3-cine"/>'
+        for case, children in (
+            ("name first", other + nested),
+            ("name last", nested + other),
+            ("wrapper", other + f"<Wrapper>{nested}</Wrapper>"),
+            ("no double count", other + f'<Item name="A"><name>B</name>{nested}</Item>'),
+        ):
+            with self.subTest(case=case):
+                xml = (f'<AcquisitionRecord><Item name="CaptureGammaEquation">{children}</Item>'
+                       f'{gamut}</AcquisitionRecord>').encode()
+                result = self.run_model(mp4(nrtm_meta(xml))).splitlines()
+                self.assertIn("GAMMA_DISPLAY=missing", result)
+                self.assertIn("GAMMA_RAW=missing", result)
+                self.assertIn("GAMMA_CLASS=unknown", result)
+                self.assertIn("REJECTED_ITEMS=1", result)
+                self.assertIn("GAMUT_CLASS=sonySGamut3Cine", result)
+                self.assertIn("GAMUT_DISPLAY=S-Gamut3.Cine", result)
+
+    def test_unambiguous_containers_keep_nested_items(self) -> None:
+        for outer in ('<Group>{}</Group>', '<Item>{}</Item>', '<Item value="other">{}</Item>',
+                      '<Item name="CodingEquations">{}</Item>',
+                      '<Item name="CodingEquations" value="rec709">{}</Item>'):
+            with self.subTest(outer=outer):
+                item = outer.format(sony_item("CaptureGammaEquation", "s-log3"))
+                result = self.run_model(mp4(nrtm_meta(xml_document([item])))).splitlines()
+                self.assertIn("REJECTED_ITEMS=0", result)
+                self.assertIn("GAMMA_DISPLAY=S-Log3", result)
+
+    def test_scalar_values(self) -> None:
+        for value, profile in (("s-log2", "sonySLog2"), ("s-log3", "sonySLog3")):
+            for repeats in (1, 2):
+                item = '<Item name="CaptureGammaEquation">' + f"<value>{value}</value>" * repeats + "</Item>"
+                result = self.run_model(mp4(nrtm_meta(xml_document([item]))))
+                self.assertIn("GAMMA_CLASS=" + profile, result)
+                self.assertIn("GAMMA_CONFLICT=false", result)
+                self.assertIn("REJECTED_ITEMS=0", result)
+
+    def test_non_scalar_declarations(self) -> None:
+        good = "<value>s-log3</value>"
+        bad = "<value><x>other</x></value>"
+        for fields in ("<value>s-<x>other</x>log3</value>", good + bad, bad + good,
+                       '<value><Item name="CaptureGammaEquation" value="s-log3"/></value>',
+                       "<name>Capture<x/>GammaEquation</name>" + good):
+            with self.subTest(fields=fields):
+                name = '' if fields.startswith("<name>") else ' name="CaptureGammaEquation"'
+                item = f'<Item{name}>{fields}</Item>'
+                gamut = sony_item("CaptureColorPrimaries", "s-gamut3-cine")
+                result = self.run_model(mp4(nrtm_meta(xml_document([item, gamut]))))
+                self.assertIn("GAMMA_RAW=missing", result)
+                self.assertIn("GAMMA_CLASS=unknown", result)
+                self.assertIn("GAMUT_CLASS=sonySGamut3Cine", result)
+                self.assertIn("REJECTED_ITEMS=1", result)
+
+    def test_item_values(self) -> None:
+        for a, b in (("s-log3-cine", "s-log2"), ("s-log2", "s-log3-cine")):
+            for item in (f'<Item name="CaptureGammaEquation"><value>{a}</value><value>{b}</value></Item>',
+                         f'<Item name="CaptureGammaEquation" value="{a}"><value>{b}</value></Item>'):
+                with self.subTest(item=item):
+                    result = self.run_model(mp4(nrtm_meta(xml_document([item]))))
+                    self.assertIn(f"GAMMA_RAW={a}|{b}", result)
+                    self.assertIn("GAMMA_CONFLICT=true", result)
+                    self.assertIn("GAMMA_CLASS=unknown", result)
+
+    def test_item_names(self) -> None:
+        for a, b in (("CaptureGammaEquation", "CodingEquations"), ("CodingEquations", "CaptureGammaEquation")):
+            for item in (f'<Item value="s-log3-cine"><name>{a}</name><name>{b}</name></Item>',
+                         f'<Item name="{a}" value="s-log3-cine"><name>{b}</name></Item>'):
+                with self.subTest(item=item):
+                    result = self.run_model(mp4(nrtm_meta(xml_document([item]))))
+                    self.assertIn("GAMMA_RAW=missing", result)
+                    self.assertIn("CODING=missing", result)
 
     def test_malformed_xml_fails_safely(self) -> None:
         output = self.run_fixture(mp4(nrtm_meta(b"<NonRealTimeMeta><Item")), exit_code=1)

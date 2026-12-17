@@ -554,7 +554,14 @@ nonisolated enum MediaExtractor {
         var observations: [VideoColorMetadata.Observation] = []
         var summaryOrigins = Set<VideoColorMetadata.Origin>()
         let hasConflict = result.conflicting
-        let allowSummary = result.failure == nil && (result.colorConsensusMode != nil || hasConflict)
+        // A conflict can be summarized only if every relevant source participates.
+        // Otherwise filtering out an incomplete track could turn it into a winner.
+        let completeConflict = hasConflict && !result.fragmented && result.globals.allSatisfy { $0.mode != nil }
+            && result.tracks.allSatisfy { track in
+                track.kind == "dbgi" || (track.scanComplete && track.supported && track.declarationAtStart
+                    && !track.observations.isEmpty && track.observations.allSatisfy { $0.mode != nil })
+            }
+        let allowSummary = result.failure == nil && (result.colorConsensusMode != nil || completeConflict)
         for global in result.globals {
             let origin = VideoColorMetadata.Origin.djiQuickTime
             observations.append(VideoColorMetadata.Observation(origin: origin, field: .gamma, raw: global.raw))

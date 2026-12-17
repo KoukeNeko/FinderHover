@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/home"
+unset FH_DJI_ACTION6_INITIAL_ENVELOPE
 env HOME="$scratch/home" VIDEO_COLOR_SAMPLES_DIR="" /bin/bash scripts/test-video-color.sh > "$scratch/output" || {
     status=$?
     cat "$scratch/output"

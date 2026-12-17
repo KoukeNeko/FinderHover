@@ -74,6 +74,52 @@ struct DJIIntegrationTests {
               && timedMeta?.colorMetadata?.gammaPresentation?.value == "D-Log M",
               "Timed djmd D-Log M reaches gammaPresentation")
 
+        // Keep mdat and offsets identical, swapping only the two trak boxes.
+        for count in [32768, 32769] {
+            let debugEntry = box("dbgi", Data(repeating: 0, count: 6) + be(1, 2))
+            let debugSD = box("stsd", be(0) + be(1) + debugEntry)
+            let debugSZ = box("stsz", be(0) + be(1) + be(UInt64(count)))
+            let debugSC = box("stsc", be(0) + be(1) + be(1) + be(UInt64(count)) + be(1))
+            func track(_ tables: Data, _ offset: UInt64) -> Data {
+                let co = box("stco", be(0) + be(1) + be(offset))
+                return box("trak", box("mdia", hdlr + box("minf", box("stbl", tables + co))))
+            }
+            let colorTables = stsd + stsz + stsc
+            let debugTables = debugSD + debugSZ + debugSC
+            let start = UInt64(16 + track(colorTables, 0).count + track(debugTables, 0).count)
+            let color = track(colorTables, start)
+            let debug = track(debugTables, start + UInt64(djmdSample.count))
+            let payload = box("mdat", djmdSample + Data(repeating: 255, count: count))
+            for (index, tracks) in [color + debug, debug + color].enumerated() {
+                let url = try write("debug-\(count)-\(index).mp4", box("moov", tracks) + payload)
+                #if FINDERHOVER_TEST_READS
+                let debugStart = start + UInt64(djmdSample.count)
+                var limits = DJIColorMetadata.Limits()
+                limits.didRead = { range in precondition(range.upperBound <= debugStart, "Read debug payload") }
+                _ = try DJIColorMetadata.read(url, limits: limits)
+                #endif
+                let video = await MediaExtractor.extractVideoMetadata(from: url)
+                let result = video?.djiColor
+                let debugTrack = result?.tracks.first { $0.kind == "dbgi" }
+                check(result?.colorConsensusMode == "D-Log M" && video?.colorMetadata?.gammaPresentation?.value == "D-Log M",
+                      "dbgi count=\(count) order=\(index) lost D-Log M")
+                check(debugTrack?.samplesRead == 0 && debugTrack?.sampleCount == count
+                      && (result?.bytesRead ?? Int.max) < Int(start) + djmdSample.count + 128, "Opaque debug payload")
+            }
+        }
+
+        let extras = Data(quickTimeColorGamma("D-Log").dropFirst(8)) + box("mvex", Data())
+        let fragmentedOffset = box("stco", be(0) + be(1) + be(mdatOffset + UInt64(extras.count)))
+        let fragmentedTable = box("stbl", stsd + stsz + stsc + fragmentedOffset)
+        let fragmentedTrack = box("trak", box("mdia", hdlr + box("minf", fragmentedTable)))
+        let fragmentedURL = try write("fragmented-conflict.mp4", box("moov", extras + fragmentedTrack) + box("mdat", djmdSample))
+        let partial = await MediaExtractor.extractVideoMetadata(from: fragmentedURL)
+        check(partial?.djiColor?.conflicting == true && partial?.djiColor?.tracks.first?.scanComplete == false,
+              "Incomplete timed declaration still conflicts with global D-Log")
+        check(partial?.djiColor?.colorConsensusMode == nil, "No consensus for incomplete conflict")
+        check(partial?.colorMetadata?.gammaPresentation == nil,
+              "Incomplete conflict must not present global D-Log: \(String(describing: partial?.colorMetadata?.gammaPresentation))")
+
         // Conflicting DJI modes (19=D-Log M and 0=Default) on one djmd track must not surface unambiguous D-Log M.
         let s19 = pb(1, pb(1, pb(1, Data("dvtm_oq101.proto".utf8)) + pb(2, Data("02.01.13".utf8))))
             + pb(2, pb(1, scalar(2, 0)) + pb(4, scalar(1, 19)))
