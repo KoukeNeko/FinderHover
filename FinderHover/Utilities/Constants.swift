@@ -223,7 +223,8 @@ nonisolated enum Constants {
         static let showVideoBitrate: Bool = true
 
         /// Default show video HDR
-        static let showVideoHDR: Bool = true
+        static let showVideoGamma: Bool = true
+        static let showVideoGamut: Bool = true
 
         /// Default show audio
         static let showAudio: Bool = true
