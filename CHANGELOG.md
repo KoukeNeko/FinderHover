@@ -2,7 +2,21 @@
 
 All notable changes to FinderHover will be documented in this file.
 
-## Version 1.10.3 (Current)
+## Version 1.11.0 (Current)
+
+### 🎬 Video Information
+
+- The popup shows gamma or Log profiles and color gamut when available in supported videos
+- Separate gamma and gamut switches inherit the previous HDR preference
+- Thanks to [@AleLosco](https://github.com/AleLosco) for the video color metadata support and tests in [#21](https://github.com/KoukeNeko/FinderHover/pull/21)
+
+### 🐛 Bug Fixes
+
+- Moving between files clears the previous file’s details while the next file loads
+
+---
+
+## Version 1.10.3
 
 ### 🐛 Bug Fixes
 
