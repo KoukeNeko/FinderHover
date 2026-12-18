@@ -74,6 +74,46 @@ struct DJIIntegrationTests {
               && timedMeta?.colorMetadata?.gammaPresentation?.value == "D-Log M",
               "Timed djmd D-Log M reaches gammaPresentation")
 
+        // FH-12: exercise both orders through MediaExtractor, including the hover label.
+        let largeFrame = pb(3, Data(repeating: 0xab, count: 250_000))
+        let stream = pb(2, pb(1, scalar(2, 0)) + pb(4, scalar(1, 19)))
+        for frameFirst in [true, false] {
+            let pair = frameFirst ? largeFrame + stream : stream + largeFrame
+            var sizes = be(UInt64(djmdSample.count)), payload = djmdSample
+            for _ in 0..<17 {
+                sizes += be(UInt64(pair.count))
+                payload += pair
+            }
+            let sz = box("stsz", be(0) + be(0) + be(18) + sizes)
+            let sc = box("stsc", be(0) + be(1) + be(1) + be(18) + be(1))
+            func movieHeader(_ start: UInt64) -> Data {
+                let co = box("stco", be(0) + be(1) + be(start))
+                let table = box("stbl", stsd + sz + sc + co)
+                return box("moov", box("trak", box("mdia", hdlr + box("minf", table))))
+            }
+            let start = UInt64(movieHeader(0).count + 8)
+            let url = try write("mixed-\(frameFirst).mp4", movieHeader(start) + box("mdat", payload))
+            #if FINDERHOVER_TEST_READS
+            let first = start + UInt64(djmdSample.count + (frameFirst ? 0 : stream.count) + largeFrame.count - 250_000)
+            let forbidden = (0..<17).map { i -> Range<UInt64> in
+                let base = first + UInt64(i * pair.count)
+                return base..<(base + 250_000)
+            }
+            var limits = DJIColorMetadata.Limits()
+            limits.didRead = { read in
+                precondition(!forbidden.contains { $0.overlaps(read) }, "FrameMeta payload read")
+            }
+            let traced = try DJIColorMetadata.read(url, limits: limits)
+            check(traced.colorConsensusMode == "D-Log M", "traced mixed sample")
+            #endif
+            let video = await MediaExtractor.extractVideoMetadata(from: url)
+            let track = video?.djiColor?.tracks.first
+            check(track?.scanComplete == true && track?.samplesRead == 18 && track?.observations.count == 18 &&
+                  video?.djiColor?.colorConsensusMode == "D-Log M", "mixed-order metadata completeness")
+            check(video?.colorMetadata?.gammaPresentation?.labelKey == "hover.video.Gamma" &&
+                  video?.colorMetadata?.gammaPresentation?.value == "D-Log M", "mixed-order hover gamma")
+        }
+
         // Keep mdat and offsets identical, swapping only the two trak boxes.
         for count in [32768, 32769] {
             let debugEntry = box("dbgi", Data(repeating: 0, count: 6) + be(1, 2))

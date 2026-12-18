@@ -39,7 +39,22 @@ nonisolated enum DJIColorMetadata {
     struct Track: Sendable {
         let index: Int
         var kind: String = "unresolved"
-        var headers: [Header] = []
+        private(set) var headers: [Header] = []
+        private(set) var schemaConflict = false
+        private(set) var supported = false
+
+        mutating func record(_ header: Header) {
+            if let first = headers.first {
+                if first.schema != header.schema {
+                    schemaConflict = true
+                    supported = false
+                }
+            } else {
+                supported = colorPath(header.schema) != nil
+            }
+            headers.append(header)
+        }
+
         var observations: [Observation] = []
         var samplesRead = 0
         var sampleCount = 0
@@ -48,10 +63,6 @@ nonisolated enum DJIColorMetadata {
         var declarationAtStart = false
         var streamSamples: [Int] = []
         var failure: String?
-        var supported: Bool {
-            !headers.isEmpty && headers.allSatisfy { colorPath($0.schema) != nil }
-                && Set(headers.map(\.schema)).count == 1
-        }
     }
     struct Global: Sendable {
         let key: String
@@ -190,11 +201,11 @@ nonisolated enum DJIColorMetadata {
     /// Finite wire decoder: length-delimited unknown fields remain opaque; they
     /// are not guessed to be nested protobuf. No groups, recursion or allocation
     /// based on untrusted lengths. Previously validated fields survive a tail error.
-    private static func decodeVarint(_ data: Data, cursor: inout Int, upperBound: Int) throws -> UInt64 {
+    private static func decodeVarint(cursor: inout Int, upperBound: Int, byteAt: (Int) throws -> UInt8) throws -> UInt64 {
         var value: UInt64 = 0
         for i in 0..<10 {
             guard cursor < upperBound else { throw Invalid.varint }
-            let byte = data[cursor]; cursor += 1
+            let byte = try byteAt(cursor); cursor += 1
             guard i != 9 || byte <= 1 else { throw Invalid.varint }
             value |= UInt64(byte & 127) << (i * 7)
             if byte & 128 == 0 { return value }
@@ -203,9 +214,15 @@ nonisolated enum DJIColorMetadata {
     }
     private struct Field { let tag: Int; let wire: Int; let range: Range<Int>; let scalar: UInt64? }
     private static func fields(_ data: Data, _ range: Range<Int>, reader: inout Reader) throws -> ([Field], Error?) {
+        try fields(range, reader: &reader) { index, _ in data[index] }
+    }
+
+    // One wire decoder and one field charge for both file and in-memory ranges.
+    private static func fields(_ range: Range<Int>, reader: inout Reader,
+                               byteAt: (Int, inout Reader) throws -> UInt8) throws -> ([Field], Error?) {
         var cursor = range.lowerBound, output: [Field] = []
         func varint() throws -> UInt64 {
-            try decodeVarint(data, cursor: &cursor, upperBound: range.upperBound)
+            try decodeVarint(cursor: &cursor, upperBound: range.upperBound) { try byteAt($0, &reader) }
         }
         do {
             while cursor < range.upperBound {
@@ -231,14 +248,24 @@ nonisolated enum DJIColorMetadata {
         } catch is CancellationError { throw CancellationError() }
         catch { return (output, error) }
     }
-    private static func sample(_ data: Data, offset: UInt64, index: Int, track: inout Track, reader: inout Reader) throws {
-        let (top, tailError) = try fields(data, 0..<data.count, reader: &reader)
+    // Scan every top-level envelope, including sample zero. Only ClipMeta and
+    // supported StreamMeta payloads are read, in that order, regardless of wire order.
+    private static func readSampleStreaming(at offset: UInt64, size: Int, index: Int,
+                                            track: inout Track, reader: inout Reader) throws {
+        let (top, tailError) = try fields(0..<size, reader: &reader) { position, r in
+            try r.bytes(offset + UInt64(position), 1)[0]
+        }
+        func payload(_ field: Field) throws -> Data {
+            guard field.wire == 2 else { throw Invalid.structure }
+            if field.range.isEmpty { return Data() }
+            return try reader.bytes(offset + UInt64(field.range.lowerBound), field.range.count)
+        }
         if top.contains(where: { $0.tag == 2 && $0.wire == 2 }) { track.streamSamples.append(index) }
         var headerError: Error?
         for clip in top where clip.tag == 1 {
             do {
-                guard clip.wire == 2 else { throw Invalid.structure }
-                let (clips, e) = try fields(data, clip.range, reader: &reader)
+                let data = try payload(clip)
+                let (clips, e) = try fields(data, 0..<data.count, reader: &reader)
                 for header in clips where header.tag == 1 {
                     guard header.wire == 2 else { throw Invalid.structure }
                     let (items, error) = try fields(data, header.range, reader: &reader)
@@ -252,7 +279,7 @@ nonisolated enum DJIColorMetadata {
                         return s
                     }
                     guard let schema = try text(1), !schema.isEmpty else { throw Invalid.schema }
-                    track.headers.append(try Header(schema: schema, libraryVersion: text(2), productVersion: text(3), model: text(10), firmware: text(6)))
+                    track.record(try Header(schema: schema, libraryVersion: text(2), productVersion: text(3), model: text(10), firmware: text(6)))
                 }
                 if let e { throw e }
             } catch is CancellationError { throw CancellationError() }
@@ -260,9 +287,9 @@ nonisolated enum DJIColorMetadata {
         }
         // Do not use an old schema after a damaged or contradictory header.
         if let headerError { throw headerError }
-        guard Set(track.headers.map(\.schema)).count <= 1 else { throw Invalid.schema }
+        guard !track.schemaConflict else { throw Invalid.schema }
         if let schema = track.headers.first?.schema, let path = colorPath(schema) {
-            func walk(_ items: [Field], level: Int, streamID: UInt64 = 0) throws {
+            func walk(_ items: [Field], data: Data, base: UInt64, level: Int, streamID: UInt64 = 0) throws {
                 guard level < path.count, level < 8 else { throw Invalid.budget }
                 for item in items where item.tag == path[level] {
                     guard item.wire == 2 else { throw Invalid.structure }
@@ -286,21 +313,25 @@ nonisolated enum DJIColorMetadata {
                         for code in codes {
                             guard code.wire == 0, let raw = code.scalar else { throw Invalid.structure }
                             track.observations.append(Observation(schema: schema, track: track.index, sample: index, streamID: videoStream,
-                                offset: offset + UInt64(code.range.lowerBound), path: path, raw: raw,
+                                offset: base + UInt64(code.range.lowerBound), path: path, raw: raw,
                                 encodedValue: data.subdata(in: code.range), defaulted: false))
                         }
                         // A present, fully valid empty ColorMode is proto3 zero;
                         // an absent message is not Normal/Default.
                         if codes.isEmpty && error == nil {
                             track.observations.append(Observation(schema: schema, track: track.index, sample: index, streamID: videoStream,
-                                offset: offset + UInt64(item.range.lowerBound), path: path, raw: 0,
+                                offset: base + UInt64(item.range.lowerBound), path: path, raw: 0,
                                 encodedValue: Data(), defaulted: true))
                         }
-                    } else { try walk(children, level: level + 1, streamID: videoStream) }
+                    } else { try walk(children, data: data, base: base, level: level + 1, streamID: videoStream) }
                     if let error { throw error }
                 }
             }
-            try walk(top, level: 0)
+            for stream in top where stream.tag == path[0] {
+                let data = try payload(stream)
+                let local = Field(tag: stream.tag, wire: stream.wire, range: 0..<data.count, scalar: nil)
+                try walk([local], data: data, base: offset + UInt64(stream.range.lowerBound), level: 0)
+            }
         }
         if let tailError { throw tailError }
         if index == 0 { track.declarationAtStart = !track.observations.isEmpty && !track.headers.isEmpty }
@@ -406,34 +437,6 @@ nonisolated enum DJIColorMetadata {
             }
         }
     }
-    /// Skip pure top-level FrameMeta (field 3) envelopes via bounded header
-    /// peeks once sample 0 confirmed a supported schema.
-    private static func readSampleStreaming(at offset: UInt64, size: Int, index: Int,
-                                            track: inout Track, reader r: inout Reader) throws {
-        var cursor = offset
-        let end = offset + UInt64(size)
-        while cursor < end {
-            let peekCount = Int(min(20, end - cursor))
-            let peek = try r.bytes(cursor, peekCount)
-            var pos = 0
-            let key = try decodeVarint(peek, cursor: &pos, upperBound: peek.count)
-            let tag = Int(key >> 3), wire = Int(key & 7)
-            guard tag > 0 else { throw Invalid.structure }
-            if tag == 3, wire == 2 {
-                guard r.fieldsRead < r.limits.protobufFields else { throw Invalid.budget }
-                r.fieldsRead += 1
-                let len = try decodeVarint(peek, cursor: &pos, upperBound: peek.count)
-                guard len <= end - cursor - UInt64(pos) else { throw Invalid.structure }
-                cursor += UInt64(pos) + len
-                continue
-            }
-            // Any non-FrameMeta field (ClipMeta/StreamMeta) falls back to full sample parsing.
-            let data = try r.bytes(offset, size)
-            try sample(data, offset: offset, index: index, track: &track, reader: &r)
-            return
-        }
-    }
-
     private static func readSamples(_ tables: [Box], descriptions: [Box], mdats: [Range<UInt64>],
                                     track: inout Track, reader r: inout Reader) throws {
         let sizesBox = try r.unique(0x7374737a, tables)
@@ -521,14 +524,9 @@ nonisolated enum DJIColorMetadata {
                 guard size > 0, size <= r.limits.sampleBytes else { throw Invalid.budget }
                 guard mdats.contains(where: { offset >= $0.lowerBound && offset <= $0.upperBound && UInt64(size) <= $0.upperBound - offset }) else { throw Invalid.structure }
                 r.samplesRead += 1
-                if sampleIndex > 0 && track.supported {
-                    try readSampleStreaming(at: offset, size: size, index: sampleIndex, track: &track, reader: &r)
-                } else {
-                    let data = try r.bytes(offset, size)
-                    try sample(data, offset: offset, index: sampleIndex, track: &track, reader: &r)
-                    if sampleIndex == 0 && !track.supported && count > r.limits.samples - trackStartSamples {
-                        throw Invalid.budget
-                    }
+                try readSampleStreaming(at: offset, size: size, index: sampleIndex, track: &track, reader: &r)
+                if sampleIndex == 0 && !track.supported && count > r.limits.samples - trackStartSamples {
+                    throw Invalid.budget
                 }
                 sampleIndex += 1; track.samplesRead = sampleIndex; offset += UInt64(size)
             }
