@@ -45,7 +45,7 @@ import Foundation
         var switchDescription = false
     }
     static func movie(_ tracks: [FixtureTrack], fragmented: Bool = false, badSize: Bool = false) -> Data {
-        let payload = tracks.flatMap(\.samples).reduce(Data(), +)
+        let payload = tracks.flatMap(\.samples).reduce(into: Data()) { $0.append($1) }
         func moov(_ start: UInt64) -> Data {
             var cursor = start, content = Data()
             for t in tracks {
@@ -54,7 +54,7 @@ import Foundation
                 let stsd = box("stsd", be(0) + be(extra.isEmpty ? 1 : 2) + box(t.type, entry) + extra)
                 let count = t.declaredCount ?? t.samples.count
                 let sz = box("stsz", be(0) + be(t.fixed ? UInt64(t.samples[0].count) : 0) + be(UInt64(count)) +
-                    (t.fixed ? Data() : t.samples.map { be(UInt64($0.count)) }.reduce(Data(), +)))
+                    (t.fixed ? Data() : t.samples.reduce(into: Data()) { $0.append(be(UInt64($1.count))) }))
                 var positions = [cursor + t.offsetAdjustment]
                 if t.chunks { for s in t.samples.dropLast() { positions.append(positions.last! + UInt64(s.count)) } }
                 let co = box(t.co64 ? "co64" : "stco", be(0) + be(UInt64(positions.count)) + positions.map { be($0, t.co64 ? 8 : 4) }.reduce(Data(), +))
@@ -266,6 +266,95 @@ import Foundation
         let longUnsupported = try read(movie([.init(samples: [sample(19, schema: "dvtm_wm169.proto")] + Array(repeating: frameOnly, count: 4100))]))
         check(longUnsupported.colorConsensusMode == nil && longUnsupported.tracks[0].failure == "budget",
               "unsupported schema stops at 4096 sample budget")
+        // FH-10: compare each header with the initial schema, retaining the full history.
+        let repeated = [sample(19)] + Array(repeating: header(oq), count: 7_999)
+        let matching = try read(movie([.init(samples: repeated)]))
+        let history = matching.tracks[0]
+        check(history.scanComplete && history.supported && matching.colorConsensusMode == "D-Log M",
+              "repeated headers preserve the initial declaration")
+        check(history.headers.count == repeated.count && history.headers.allSatisfy {
+            $0.schema == oq && $0.libraryVersion == "02.01.16"
+        }, "all original headers retained")
+        for position in [1, repeated.count - 1] {
+            var changed = repeated
+            changed[position] = header(wa)
+            let result = try read(movie([.init(samples: changed)]))
+            let track = result.tracks[0]
+            check(!track.supported && !track.scanComplete && track.failure == "schema" &&
+                  result.colorConsensusMode == nil, "early or final schema disagreement")
+            check(track.headers.count == position + 1 && track.headers.last?.schema == wa &&
+                  track.observations.map(\.raw) == [19], "retain conflicting header and prior observation")
+        }
+
+        // FH-11: the initial ClipMeta + StreamMeta costs 9 fields. Each subsequent
+        // sample costs exactly 3, independent of the position of the opaque field.
+        let frames = pb(3, Data()) + pb(3, Data())
+        let unknown = scalar(8, 1)
+        for tail in [frames + unknown, unknown + frames] {
+            let inputs = [sample(19)] + Array(repeating: tail, count: 16_382)
+            let result = try read(movie([.init(samples: inputs)]))
+            let track = result.tracks[0]
+            check(track.scanComplete && track.samplesRead == inputs.count && track.failure == nil &&
+                  result.colorConsensusMode == "D-Log M" && track.observations.map(\.raw) == [19],
+                  "production field budget is independent of fallback order")
+            let small = movie([.init(samples: Array(inputs.prefix(101)))])
+            var exact = DJIColorMetadata.Limits()
+            exact.protobufFields = 9 + 100 * 3
+            let fits = try read(small, limits: exact)
+            check(fits.tracks[0].scanComplete && fits.colorConsensusMode == "D-Log M", "exact field limit")
+            exact.protobufFields -= 1
+            let over = try read(small, limits: exact)
+            let stopped = over.tracks[0]
+            check(stopped.failure == "budget" && !stopped.scanComplete && stopped.samplesRead == 100 &&
+                  over.colorConsensusMode == nil && stopped.observations.map(\.raw) == [19],
+                  "repeated fallback cannot bypass the cumulative field limit")
+        }
+        let suffix = movie([.init(samples: [sample(19), frames + stream(scalar(1, 2))])])
+        let laterMode = try read(suffix)
+        let values = laterMode.tracks[0].observations
+        check(laterMode.conflicting && laterMode.colorConsensusMode == nil && values.map(\.raw) == [19, 2] &&
+              values.last?.offset == UInt64(suffix.count - 1), "fallback preserves absolute offsets and conflicts")
+        // FH-12: the position of a large opaque FrameMeta must not affect either budget.
+        let largePayload = Data(repeating: 0xab, count: 250_000)
+        let bigFrame = pb(3, largePayload)
+        let declaration = stream(scalar(1, 19))
+        let initial = sample(19)
+        var totals: [Int] = []
+        for frameFirst in [true, false] {
+            let pair = frameFirst ? bigFrame + declaration : declaration + bigFrame
+            let bytes = movie([.init(samples: [initial] + Array(repeating: pair, count: 17))])
+            var exact = DJIColorMetadata.Limits()
+            exact.protobufFields = 9 + 17 * 6 // One frame envelope and five stream fields.
+            let result = try read(bytes, limits: exact)
+            let track = result.tracks[0]
+            check(track.scanComplete && track.samplesRead == 18 && track.observations.count == 18 &&
+                  result.colorConsensusMode == "D-Log M", "mixed sample coverage at exact field limit")
+            totals.append(result.bytesRead)
+            let firstCode = bytes.count - 17 * pair.count + (frameFirst ? bigFrame.count : 0) + declaration.count - 1
+            let offsets = (0..<17).map { UInt64(firstCode + $0 * pair.count) }
+            check(track.observations.dropFirst().map(\.offset) == offsets, "absolute offsets across skipped frames")
+            exact.protobufFields -= 1
+            let short = try read(bytes, limits: exact)
+            check(short.tracks[0].failure == "budget" && short.colorConsensusMode == nil, "one field short")
+        }
+        check(totals[0] == totals[1] && totals[0] < 1024, "same bounded reads regardless of wire order")
+        let heavyStream = stream(scalar(1, 19) + pb(90, largePayload))
+        let heavy = try read(movie([.init(samples: [initial] + Array(repeating: heavyStream, count: 17))]))
+        check(heavy.bytesRead >= 4_000_000 && heavy.bytesRead <= 4 * 1024 * 1024 &&
+              heavy.tracks[0].failure == "budget" && heavy.tracks[0].samplesRead == 17 &&
+              !heavy.tracks[0].scanComplete && heavy.colorConsensusMode == nil, "real 4 MiB stream read cap")
+        let opaqueFields = scalar(300, UInt64.max) + pb(301, largePayload)
+        let mixedTop = try one(declaration + opaqueFields + header(oq))
+        check(mixedTop.colorConsensusMode == "D-Log M" && mixedTop.bytesRead < 1024,
+              "multibyte unknown fields and stream before initial header")
+        let lateConflict = declaration + bigFrame + header(wa)
+        let rejected = try read(movie([.init(samples: [initial, lateConflict])]))
+        check(rejected.tracks[0].failure == "schema" && rejected.tracks[0].observations.count == 1 &&
+              rejected.colorConsensusMode == nil, "late header invalidates same-sample stream")
+        let badFrame = declaration + Data([0x1a, 0x80, 0x02, 0])
+        let broken = try read(movie([.init(samples: [initial, badFrame, initial])]))
+        check(broken.tracks[0].failure == "structure" && broken.tracks[0].observations.count == 2 &&
+              !broken.tracks[0].scanComplete && broken.colorConsensusMode == nil, "frame length crosses sample boundary")
         let syntheticChecks = checks
         // Optional public raw-stream prefix, not a complete MOV or a known-profile fixture.
         if let path = ProcessInfo.processInfo.environment["FH_DJI_ACTION6_INITIAL_ENVELOPE"] {
