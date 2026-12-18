@@ -115,9 +115,13 @@ import Foundation
         check(tail.tracks[0].observations.count == 1 && tail.consensusMode == nil, "same-sample malformed tail")
         let nestedTail = try one(header(oq) + stream(scalar(1, 19) + Data([0x80])))
         check(nestedTail.tracks[0].observations.count == 1 && nestedTail.consensusMode == nil, "nested malformed tail")
-        for invalid in [Data([0]), Data([0x0b]), Data([0x0f]), Data([0x80]), Data(repeating: 0xff, count: 10),
-                        Data([0x08]) + Data(repeating: 0xff, count: 9) + Data([2]),
-                        Data([0x0a, 0x7f, 0]), Data([0x09, 0]), Data([0x0d, 0])] {
+        let invalidCases: [Data] = [
+            Data([0]), Data([0x0b]), Data([0x0f]), Data([0x80]),
+            Data(repeating: 0xff, count: 10),
+            Data([0x08]) + Data(repeating: 0xff, count: 9) + Data([2]),
+            Data([0x0a, 0x7f, 0]), Data([0x09, 0]), Data([0x0d, 0])
+        ]
+        for invalid in invalidCases {
             check(try one(invalid).tracks[0].failure != nil, "invalid wire/varint/length")
         }
         check(try one(header(oq) + stream(pb(1, Data([19])))).consensusMode == nil, "wrong enum wire")
